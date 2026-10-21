@@ -1,155 +1,384 @@
 #!/usr/bin/env bash
 
-# create a new commit interactively following conventional commits rules and trailers
-#   git-create-commit --> starts the guided prompt to build the commit message
+# create a new commit following conventional commits rules and trailers
+# reference: https://www.conventionalcommits.org/en/v1.0.0/
+#   git-create-commit            --> guided interactive prompt (needs a terminal)
+#   git-create-commit [options]  --> values from flags, no prompts needed (scripting / LLM friendly)
+#   git-create-commit --help     --> full usage
+#
+# any value not given via flag is prompted for when stdin is a terminal.
+# without a terminal (or with --non-interactive) missing required values are an error: it never hangs.
+#
+# the breaking change footer uses the "BREAKING-CHANGE:" token (spec synonym of "BREAKING CHANGE:")
+# because git trailers do not accept tokens containing spaces.
+#
+# the spec defines no scope list (a scope is a noun describing a section of the codebase), so the
+# interactive scope prompt suggests, in this order: scopes configured for the repository with
+# "git config --add create-commit.scope <scope>", scopes already used in the repository history,
+# and finally the common defaults in SCOPES below. free typing is always possible.
+
+TYPES=(feat fix docs chore refactor test ci release)
+SCOPES=(auth api ui db deps config build ci docs cli core i18n)
+
+usage() {
+  cat <<USAGE
+Usage: git-create-commit [options]
+
+Create a conventional commit "<type>(<scope>)!: <description>" with optional body and trailers.
+Without options a guided prompt starts (needs a terminal). Any value not given via
+flag is prompted for; without a terminal, missing required values are an error.
+
+Options:
+  -t, --type <type>            one of: ${TYPES[*]}
+  -s, --scope <scope>          optional scope (lowercased, spaces removed, only a-z 0-9 . _ / -)
+                               interactive mode suggests scopes from "git config --get-all
+                               create-commit.scope", the repository history, then common defaults
+  -d, --desc <text>            description: imperative, lowercase, single line, no trailing period
+  -b, --body <text>            optional body, may contain newlines (flag only, never prompted)
+      --breaking               mark as breaking change: adds "!" before the colon
+      --breaking-change <text> add "BREAKING-CHANGE: <text>" trailer (implies --breaking)
+      --refs <owner/repo#N>    "Refs: owner/repo#N" trailer (related issue, not resolved)
+      --closes <owner/repo#N>  "Closes: owner/repo#N" trailer (issue fully resolved)
+  -a, --assisted-by <sig>      "Assisted-by: <sig>" trailer (e.g. claude-code/claude-fable-5-1)
+      --trailer <Token: value> any extra trailer, repeatable (flag only, never prompted)
+  -n, --dry-run                print the git command without running it
+  -y, --non-interactive        never prompt, even in a terminal
+  -h, --help                   show this help
+
+Examples:
+  git-create-commit -t feat -s auth -d "add login" --closes acme/app#12 -a claude-code/claude-fable-5-1
+  git-create-commit -t feat -s api -d "drop v1 endpoints" --breaking-change "v1 endpoints removed, use v2"
+  git-create-commit -t chore -d "bump deps" --refs acme/app#7 --trailer "Reviewed-by: Jane" --dry-run
+USAGE
+}
+
+err() { echo "Error: $*" >&2; }
+
+validate_type() {
+  local t
+  for t in "${TYPES[@]}"; do
+    [ "$1" = "$t" ] && return 0
+  done
+  err "invalid type '$1'. Allowed: ${TYPES[*]}"
+  return 1
+}
+
+validate_single_line() {
+  case "$2" in
+    *$'\n'*) err "$1 must be a single line"; return 1 ;;
+  esac
+  return 0
+}
+
+# sanitize scope: lowercase and remove spaces
+sanitize_scope() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' '; }
+
+# scope is a noun describing a section of the codebase: keep it to safe characters
+validate_scope() {
+  case "$1" in
+    *[!a-z0-9._/-]*) err "scope may only contain a-z 0-9 . _ / - : '$1'"; return 1 ;;
+  esac
+  return 0
+}
+
+# scope presets, one per line: configured scopes first, then the most used scopes in the
+# last 500 commit subjects of the current repository, then the common defaults
+# (invalid ones filtered out, duplicates removed, max 15)
+scope_presets() {
+  {
+    git config --get-all create-commit.scope 2>/dev/null
+    git log -n 500 --format=%s 2>/dev/null \
+      | sed -n 's/^[a-zA-Z]*(\([^)]*\))!\{0,1\}: .*/\1/p' \
+      | sort | uniq -c | sort -rn | awk '{print $2}'
+    printf '%s\n' "${SCOPES[@]}"
+  } | grep -E '^[a-z0-9._/-]+$' | awk '!seen[$0]++' | head -n 15
+}
+
+validate_desc() {
+  case "$1" in
+    "") err "description cannot be empty"; return 1 ;;
+    *$'\n'*) err "description must be a single line"; return 1 ;;
+    *.) err "description must not end with a period"; return 1 ;;
+    [[:upper:]]*) err "description must start with a lowercase letter"; return 1 ;;
+  esac
+  return 0
+}
+
+# enforce fully qualified issue paths: owner/repo#123
+validate_issue_ref() {
+  validate_single_line "issue reference" "$1" || return 1
+  case "$1" in
+    */*#*) ;;
+    *) err "issue MUST use the fully qualified project path (e.g. owner/repo#123). Bare numbers like '#123' are not allowed."; return 1 ;;
+  esac
+  case "${1##*#}" in
+    "" | *[!0-9]*) err "issue number after '#' must be numeric: '$1'"; return 1 ;;
+  esac
+  return 0
+}
+
+# extra trailers must look like "Token: value" with a hyphenated token (git trailer format)
+validate_trailer() {
+  validate_single_line "trailer" "$1" || return 1
+  case "$1" in
+    *": "*) ;;
+    *) err "trailer must be in the form 'Token: value': '$1'"; return 1 ;;
+  esac
+  case "${1%%: *}" in
+    "" | *[!A-Za-z0-9-]*) err "trailer token may only contain letters, digits and hyphens: '${1%%: *}'"; return 1 ;;
+  esac
+  [ -n "${1#*: }" ] || { err "trailer value cannot be empty: '$1'"; return 1; }
+  return 0
+}
+
+# ask "<prompt>" -> sets REPLY; fails (instead of looping) if stdin is closed
+ask() {
+  printf '%s' "$1"
+  read -r REPLY || { echo; err "input closed, aborted."; return 1; }
+}
+
 git-create-commit() {
-  echo "=== Guided Commit Creation ==="
+  local type="" scope="" desc="" body="" breaking=0 breaking_change="" issue_kind="" issue_ref="" assisted_by=""
+  local trailers=()
+  local scope_set=0 breaking_set=0 issue_set=0 assisted_set=0 dry_run=0 interactive=0 banner_shown=0
+  [ -t 0 ] && interactive=1
 
-  # 1. select type
-  local types=("feat" "fix" "docs" "chore" "refactor" "test" "ci" "release" "Quit")
-  local selected_type=""
-
-  echo "Select the commit type:"
-  PS3="Enter a number (1-${#types[@]}): "
-  select opt in "${types[@]}"; do
-    if [ "$opt" = "Quit" ]; then
-      echo "Aborted."
-      return 0
-    elif [ -n "$opt" ]; then
-      selected_type="$opt"
-      break
-    else
-      echo "Invalid option. Try again."
-    fi
+  # 0. parse flags
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}"; continue ;;
+      -t|--type)        [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; type="$2"; shift 2 ;;
+      -s|--scope)       [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; scope="$2"; scope_set=1; shift 2 ;;
+      -d|--desc|--description)
+                        [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; desc="$2"; shift 2 ;;
+      -b|--body)        [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; body="$2"; shift 2 ;;
+      --breaking)       breaking=1; breaking_set=1; shift ;;
+      --breaking-change)
+                        [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; breaking_change="$2"; breaking=1; breaking_set=1; shift 2 ;;
+      --refs|--closes)
+        [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }
+        if [ "$issue_set" = 1 ]; then err "--refs and --closes are mutually exclusive"; return 1; fi
+        if [ "$1" = "--refs" ]; then issue_kind="Refs"; else issue_kind="Closes"; fi
+        issue_ref="$2"; issue_set=1; shift 2 ;;
+      -a|--assisted-by) [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; assisted_by="$2"; assisted_set=1; shift 2 ;;
+      --trailer)        [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; trailers+=("$2"); shift 2 ;;
+      -n|--dry-run)     dry_run=1; shift ;;
+      -y|--non-interactive) interactive=0; shift ;;
+      -h|--help)        usage; return 0 ;;
+      *) err "unknown option '$1'"; usage >&2; return 1 ;;
+    esac
   done
 
-  # 2. ask for scope (optional)
-  local scope=""
-  printf "Enter the scope (optional, press Enter to skip, e.g., 'auth', 'ui'): "
-  read input_scope
-  if [ -n "$input_scope" ]; then
-    # sanitize: lowercase and remove spaces
-    scope=$(echo "$input_scope" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+  banner() { [ "$banner_shown" = 1 ] || { echo "=== Guided Commit Creation ==="; banner_shown=1; }; }
+
+  # 1. type
+  if [ -n "$type" ]; then
+    validate_type "$type" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    echo "Select the commit type:"
+    PS3="Enter a number (1-$((${#TYPES[@]} + 1))): "
+    select opt in "${TYPES[@]}" "Quit"; do
+      if [ "$opt" = "Quit" ]; then
+        echo "Aborted."
+        return 0
+      elif [ -n "$opt" ]; then
+        type="$opt"
+        break
+      else
+        echo "Invalid option. Try again."
+      fi
+    done
+    [ -n "$type" ] || { echo; err "no type selected, aborted."; return 1; }
+  else
+    err "--type is required (prompts disabled: no terminal or --non-interactive)"
+    usage >&2
+    return 1
   fi
 
-  # 3. ask for description
-  local description=""
-  while true; do
-    printf "Enter a brief description (imperative mood, lowercase, no period, e.g., 'add auth system'): "
-    read input_desc
-
-    if [ -n "$input_desc" ]; then
-      description="$input_desc"
-      break
-    else
-      echo "Error: Description cannot be empty."
+  # 2. scope (optional)
+  if [ "$scope_set" = 1 ]; then
+    validate_single_line "scope" "$scope" || return 1
+    scope=$(sanitize_scope "$scope")
+    validate_scope "$scope" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    local presets=() p i
+    while IFS= read -r p; do
+      [ -n "$p" ] && presets+=("$p")
+    done < <(scope_presets)
+    if [ "${#presets[@]}" -gt 0 ]; then
+      echo ""
+      echo "Select the scope (configured, used in this repository, or common defaults):"
+      for i in "${!presets[@]}"; do
+        printf '%d) %s\n' "$((i + 1))" "${presets[$i]}"
+      done
     fi
-  done
-
-  # 4. ask for issue relationship (Refs/Closes)
-  local trailer_issue_type=""
-  local issue_ref=""
-
-  echo ""
-  echo "Does this commit relate to an issue?"
-  echo "1) Refs (related but does not resolve)"
-  echo "2) Closes (fully resolves issue)"
-  printf "Enter 1 or 2 (press Enter for None): "
-  read issue_opt
-
-  case "$issue_opt" in
-    1)
-      trailer_issue_type="Refs"
-      ;;
-    2)
-      trailer_issue_type="Closes"
-      ;;
-    *)
-      trailer_issue_type=""
-      ;;
-  esac
-
-  # enforce fully qualified issue paths if an issue is selected
-  if [ -n "$trailer_issue_type" ]; then
     while true; do
-      printf "Enter the FULLY QUALIFIED issue reference (e.g., owner/repo#123): "
-      read input_ref
-
-      # escaped '#' to prevent Zsh bad pattern errors
-      case "$input_ref" in
-        */*\#*[0-9]*)
-           issue_ref="$input_ref"
-           break
-           ;;
+      if [ "${#presets[@]}" -gt 0 ]; then
+        ask "Enter a number (1-${#presets[@]}), type a new scope, or press Enter to skip: " || return 1
+      else
+        ask "Enter the scope (optional, press Enter to skip, e.g., 'auth', 'ui'): " || return 1
+      fi
+      case "$REPLY" in
+        "")
+          scope=""
+          break
+          ;;
+        *[!0-9]*)
+          scope=$(sanitize_scope "$REPLY")
+          validate_scope "$scope" && break
+          ;;
         *)
-           echo "Error: Issue MUST use the fully qualified project path. Bare numbers like '#123' are not allowed."
-           ;;
+          # a number picks a preset; with no presets a numeric scope is taken literally
+          if [ "${#presets[@]}" -eq 0 ]; then
+            scope="$REPLY"
+            break
+          elif [ "$REPLY" -ge 1 ] && [ "$REPLY" -le "${#presets[@]}" ]; then
+            scope="${presets[$((REPLY - 1))]}"
+            break
+          else
+            echo "Invalid option. Try again."
+          fi
+          ;;
       esac
     done
   fi
 
-  # 5. ask for AI assistance (Assisted-by)
-  local assisted_by=""
-  echo ""
-  printf "Did an AI help write this code? (y/N): "
-  read ai_help
-  case "$ai_help" in
-    [yY]|[yY][eE][sS])
-      while true; do
-         printf "Enter the AI signature (e.g., claude-code/claude-opus-4.8): "
-         read input_ai
-         if [ -n "$input_ai" ]; then
-           assisted_by="$input_ai"
-           break
-         else
-           echo "Error: AI signature cannot be empty if AI assisted."
-         fi
-      done
-      ;;
-  esac
+  # 3. description (required)
+  if [ -n "$desc" ]; then
+    validate_desc "$desc" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    while true; do
+      ask "Enter a brief description (imperative mood, lowercase, no period, e.g., 'add auth system'): " || return 1
+      if validate_desc "$REPLY"; then
+        desc="$REPLY"
+        break
+      fi
+    done
+  else
+    err "--desc is required (prompts disabled: no terminal or --non-interactive)"
+    usage >&2
+    return 1
+  fi
 
-  # 6. construct the final commit message header
+  # 4. breaking change ("!" marker and/or BREAKING-CHANGE trailer)
+  if [ "$breaking_set" = 1 ]; then
+    validate_single_line "breaking change text" "$breaking_change" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    echo ""
+    ask "Is this a BREAKING CHANGE? (y/N): " || return 1
+    case "$REPLY" in
+      [yY]|[yY][eE][sS])
+        breaking=1
+        ask "Describe the breaking change (optional, press Enter to only mark with '!'): " || return 1
+        breaking_change="$REPLY"
+        ;;
+    esac
+  fi
+
+  # 5. issue relationship (Refs/Closes)
+  if [ "$issue_set" = 1 ]; then
+    validate_issue_ref "$issue_ref" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    echo ""
+    echo "Does this commit relate to an issue?"
+    echo "1) Refs (related but does not resolve)"
+    echo "2) Closes (fully resolves issue)"
+    ask "Enter 1 or 2 (press Enter for None): " || return 1
+    case "$REPLY" in
+      1) issue_kind="Refs" ;;
+      2) issue_kind="Closes" ;;
+      *) issue_kind="" ;;
+    esac
+    if [ -n "$issue_kind" ]; then
+      while true; do
+        ask "Enter the FULLY QUALIFIED issue reference (e.g., owner/repo#123): " || return 1
+        if validate_issue_ref "$REPLY"; then
+          issue_ref="$REPLY"
+          break
+        fi
+      done
+    fi
+  fi
+
+  # 6. AI assistance (Assisted-by)
+  if [ "$assisted_set" = 1 ]; then
+    validate_single_line "AI signature" "$assisted_by" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    echo ""
+    ask "Did an AI help write this code? (y/N): " || return 1
+    case "$REPLY" in
+      [yY]|[yY][eE][sS])
+        while true; do
+          ask "Enter the AI signature (e.g., claude-code/claude-fable-5-1): " || return 1
+          if [ -n "$REPLY" ]; then
+            assisted_by="$REPLY"
+            break
+          fi
+          err "AI signature cannot be empty if AI assisted."
+        done
+        ;;
+    esac
+  fi
+
+  # 7. extra trailers (flag only)
+  local t
+  for t in "${trailers[@]}"; do
+    validate_trailer "$t" || return 1
+  done
+
+  # 8. commit message header
+  local bang=""
+  [ "$breaking" = 1 ] && bang="!"
   local commit_msg=""
   if [ -n "$scope" ]; then
-    commit_msg="${selected_type}(${scope}): ${description}"
+    commit_msg="${type}(${scope})${bang}: ${desc}"
   else
-    commit_msg="${selected_type}: ${description}"
+    commit_msg="${type}${bang}: ${desc}"
+  fi
+  if [ "${#commit_msg}" -gt 72 ]; then
+    echo "Warning: header is ${#commit_msg} characters, longer than 72." >&2
   fi
 
-  # 7. construct the git command using an array for safe execution with spaces/quotes
+  # 9. git command as an array for safe execution with spaces/quotes; trailers in the same order as displayed
   local cmd=(git commit -m "$commit_msg")
+  [ -n "$body" ] && cmd+=(-m "$body")
+  local all_trailers=()
+  [ -n "$breaking_change" ] && all_trailers+=("BREAKING-CHANGE: ${breaking_change}")
+  [ -n "$issue_kind" ] && [ -n "$issue_ref" ] && all_trailers+=("${issue_kind}: ${issue_ref}")
+  [ -n "$assisted_by" ] && all_trailers+=("Assisted-by: ${assisted_by}")
+  for t in "${trailers[@]}"; do
+    all_trailers+=("$t")
+  done
+  for t in "${all_trailers[@]}"; do
+    cmd+=(--trailer "$t")
+  done
 
-  # append issue trailer if present
-  if [ -n "$trailer_issue_type" ] && [ -n "$issue_ref" ]; then
-    cmd+=(--trailer "${trailer_issue_type}: ${issue_ref}")
-  fi
-
-  # append AI trailer if present
-  if [ -n "$assisted_by" ]; then
-    cmd+=(--trailer "Assisted-by: ${assisted_by}")
-  fi
-
-  # 8. display and execute
+  # 10. display and execute
   echo ""
-  echo "--- Executing Command ---"
-
-  # print the command visually without dangling backslashes
+  if [ "$dry_run" = 1 ]; then
+    echo "--- Dry Run (not executed) ---"
+  else
+    echo "--- Executing Command ---"
+  fi
   echo -n "git commit -m \"$commit_msg\""
-
-  if [ -n "$trailer_issue_type" ] && [ -n "$issue_ref" ]; then
+  if [ -n "$body" ]; then
     echo " \\"
-    echo -n "  --trailer \"${trailer_issue_type}: ${issue_ref}\""
+    echo -n "  -m \"$body\""
   fi
-
-  if [ -n "$assisted_by" ]; then
+  for t in "${all_trailers[@]}"; do
     echo " \\"
-    echo -n "  --trailer \"Assisted-by: ${assisted_by}\""
-  fi
-
+    echo -n "  --trailer \"$t\""
+  done
   echo ""
   echo "-------------------------"
 
-  # execute the array safely
+  [ "$dry_run" = 1 ] && return 0
   "${cmd[@]}"
 }
 

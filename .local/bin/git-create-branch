@@ -1,81 +1,178 @@
 #!/usr/bin/env bash
 
-# create a new branch interactively following conventional branching rules
-#   git-create-branch --> starts the guided prompt to build the branch name
-git-create-branch() {
-  echo "=== Guided Branch Creation ==="
+# create a new branch following conventional branching rules
+# reference: https://conventionalbranch.org/
+#   git-create-branch            --> guided interactive prompt (needs a terminal)
+#   git-create-branch [options]  --> values from flags, no prompts needed (scripting / LLM friendly)
+#   git-create-branch --help     --> full usage
+#
+# any value not given via flag is prompted for when stdin is a terminal.
+# without a terminal (or with --non-interactive) missing required values are an error: it never hangs.
+#
+# prefixes: the spec defines feat, fix, hotfix, release, chore and the AI source prefix claude;
+# docs, refactor, test and ci are team extensions mirroring the commit types.
 
-  # 1. select prefix
-  local prefixes=("feat" "fix" "docs" "chore" "refactor" "test" "ci" "release" "Quit")
-  local selected_prefix=""
+PREFIXES=(feat fix hotfix docs chore refactor test ci release claude)
 
-  echo "Select the branch type (prefix):"
-  # PS3 is the prompt string used by the 'select' command
-  PS3="Enter a number (1-${#prefixes[@]}): "
-  select opt in "${prefixes[@]}"; do
-    if [ "$opt" = "Quit" ]; then
-      echo "Aborted."
-      return 0
-    elif [ -n "$opt" ]; then
-      selected_prefix="$opt"
-      break
-    else
-      echo "Invalid option. Try again."
-    fi
+usage() {
+  cat <<USAGE
+Usage: git-create-branch [options]
+
+Create and switch to a branch named "<type>/<issue>-<description>" (or "<type>/<description>").
+Without options a guided prompt starts (needs a terminal). Any value not given via
+flag is prompted for; without a terminal, missing required values are an error.
+
+Options:
+  -t, --type <type>        branch prefix, one of: ${PREFIXES[*]}
+  -i, --issue <number>     optional issue number (digits only)
+  -d, --desc <text>        description; sanitized to lowercase a-z 0-9 . - (dots kept for versions)
+  -n, --dry-run            print the git command without running it
+  -y, --non-interactive    never prompt, even in a terminal
+  -h, --help               show this help
+
+Examples:
+  git-create-branch -t fix -i 42 -d "login auth"      # -> fix/42-login-auth
+  git-create-branch -t release -d "v1.2.0" --dry-run   # -> release/v1.2.0
+  git-create-branch -t claude -d "New Thing!"          # -> claude/new-thing
+USAGE
+}
+
+err() { echo "Error: $*" >&2; }
+
+validate_prefix() {
+  local p
+  for p in "${PREFIXES[@]}"; do
+    [ "$1" = "$p" ] && return 0
   done
+  err "invalid type '$1'. Allowed: ${PREFIXES[*]}"
+  return 1
+}
 
-  # 2. ask for issue number (optional for all prefixes)
-  local issue_number=""
-  while true; do
-    printf "Enter the issue number (optional, press Enter to skip, e.g., 102): "
-    read input_issue
+# empty is allowed (issue is optional); otherwise strictly numeric
+validate_issue() {
+  case "$1" in
+    "") return 0 ;;
+    *[!0-9]*) err "issue number must be strictly numeric: '$1'"; return 1 ;;
+  esac
+  return 0
+}
 
-    # if empty, break out of the loop immediately
-    if [ -z "$input_issue" ]; then
-      break
-    fi
+# sanitize description:
+#   1. tr: convert to lowercase, newlines become hyphens
+#   2. sed: replace any character that is not a-z 0-9 . with a hyphen
+#   3. sed: collapse multiple sequential hyphens into a single hyphen
+#   4. sed: a hyphen must not sit next to a dot, drop the hyphens around dots
+#   5. sed: collapse multiple sequential dots into a single dot
+#   6. sed: remove leading and trailing hyphens and dots
+sanitize_desc() {
+  printf '%s' "$1" \
+    | tr '[:upper:]\n' '[:lower:]-' \
+    | sed 's/[^a-z0-9.]/-/g' \
+    | sed 's/-\{2,\}/-/g' \
+    | sed 's/-*\.-*/./g' \
+    | sed 's/\.\{2,\}/./g' \
+    | sed 's/^[-.]*//;s/[-.]*$//'
+}
 
-    # check if the input is strictly numeric using case for bash/zsh cross-compatibility
-    case "$input_issue" in
-      *[!0-9]*)
-        echo "Error: Issue number must be strictly numeric if provided. Try again."
-        ;;
-      *)
-        issue_number="$input_issue"
-        break
-        ;;
+# ask "<prompt>" -> sets REPLY; fails (instead of looping) if stdin is closed
+ask() {
+  printf '%s' "$1"
+  read -r REPLY || { echo; err "input closed, aborted."; return 1; }
+}
+
+git-create-branch() {
+  local prefix="" issue="" desc="" issue_set=0 dry_run=0 interactive=0 banner_shown=0
+  [ -t 0 ] && interactive=1
+
+  # 0. parse flags
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --*=*) set -- "${1%%=*}" "${1#*=}" "${@:2}"; continue ;;
+      -t|--type|--prefix) [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; prefix="$2"; shift 2 ;;
+      -i|--issue)         [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; issue="$2"; issue_set=1; shift 2 ;;
+      -d|--desc|--description)
+                          [ $# -ge 2 ] || { err "$1 requires a value"; return 1; }; desc="$2"; shift 2 ;;
+      -n|--dry-run)       dry_run=1; shift ;;
+      -y|--non-interactive) interactive=0; shift ;;
+      -h|--help)          usage; return 0 ;;
+      *) err "unknown option '$1'"; usage >&2; return 1 ;;
     esac
   done
 
-  # 3. ask for description (mandatory)
-  local description=""
-  while true; do
-    printf "Enter a brief description (e.g., 'login auth'): "
-    read input_desc
+  banner() { [ "$banner_shown" = 1 ] || { echo "=== Guided Branch Creation ==="; banner_shown=1; }; }
 
-    if [ -n "$input_desc" ]; then
-      # sanitize input:
-      #   1. tr: convert to lowercase
-      #   2. sed: replace any non-alphanumeric character with a hyphen
-      #   3. sed: collapse multiple sequential hyphens into a single hyphen
-      #   4. sed: remove trailing and leading hyphens just in case
-      description=$(echo "$input_desc" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g' | sed 's/-\{2,\}/-/g' | sed 's/^-//;s/-$//')
-      break
-    else
-      echo "Error: Description cannot be empty."
-    fi
-  done
-
-  # 4. construct the final branch name
-  local branch_name=""
-  if [ -n "$issue_number" ]; then
-    branch_name="${selected_prefix}/${issue_number}-${description}"
+  # 1. prefix
+  if [ -n "$prefix" ]; then
+    validate_prefix "$prefix" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    echo "Select the branch type (prefix):"
+    # PS3 is the prompt string used by the 'select' command
+    PS3="Enter a number (1-$((${#PREFIXES[@]} + 1))): "
+    select opt in "${PREFIXES[@]}" "Quit"; do
+      if [ "$opt" = "Quit" ]; then
+        echo "Aborted."
+        return 0
+      elif [ -n "$opt" ]; then
+        prefix="$opt"
+        break
+      else
+        echo "Invalid option. Try again."
+      fi
+    done
+    [ -n "$prefix" ] || { echo; err "no type selected, aborted."; return 1; }
   else
-    branch_name="${selected_prefix}/${description}"
+    err "--type is required (prompts disabled: no terminal or --non-interactive)"
+    usage >&2
+    return 1
+  fi
+
+  # 2. issue number (optional)
+  if [ "$issue_set" = 1 ]; then
+    validate_issue "$issue" || return 1
+  elif [ "$interactive" = 1 ]; then
+    banner
+    while true; do
+      ask "Enter the issue number (optional, press Enter to skip, e.g., 102): " || return 1
+      if validate_issue "$REPLY"; then
+        issue="$REPLY"
+        break
+      fi
+    done
+  fi
+
+  # 3. description (required, non-empty after sanitization)
+  if [ -n "$desc" ]; then
+    desc=$(sanitize_desc "$desc")
+    [ -n "$desc" ] || { err "description contains no alphanumeric characters"; return 1; }
+  elif [ "$interactive" = 1 ]; then
+    banner
+    while true; do
+      ask "Enter a brief description (e.g., 'login auth'): " || return 1
+      desc=$(sanitize_desc "$REPLY")
+      [ -n "$desc" ] && break
+      err "description cannot be empty (needs at least one letter or digit)."
+    done
+  else
+    err "--desc is required (prompts disabled: no terminal or --non-interactive)"
+    usage >&2
+    return 1
+  fi
+
+  # 4. final branch name
+  local branch_name=""
+  if [ -n "$issue" ]; then
+    branch_name="${prefix}/${issue}-${desc}"
+  else
+    branch_name="${prefix}/${desc}"
   fi
 
   # 5. create and checkout the branch
   echo ""
+  if [ "$dry_run" = 1 ]; then
+    echo "Dry run (not executed): git checkout -b \"$branch_name\""
+    return 0
+  fi
   echo "Creating and switching to branch: $branch_name"
   git checkout -b "$branch_name"
 }
