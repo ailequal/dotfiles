@@ -14,6 +14,9 @@ export PATH="$PATH:$(go env GOPATH)/bin"
 # homebrew path fix for non root user
 # export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH" # macos only
 
+# homebrew curl (keg-only, takes precedence over system curl)
+export PATH="/opt/homebrew/opt/curl/bin:$PATH" # macos only
+
 # cli editor
 export EDITOR="vim"
 export SUDO_EDITOR="vim"
