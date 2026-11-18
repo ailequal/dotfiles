@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+
+#########
+# glowc #
+#########
+
+# Render a Markdown file with glow, HTML comments included.
+#
+# glow has no option for this: its renderer (glamour) sanitizes raw HTML and
+# drops it, so every '<!-- ... -->' disappears from the output whatever the
+# flags. This script therefore rewrites the comments as ordinary Markdown in a
+# temporary copy and hands that copy to glow; the original is only ever read.
+# See: https://github.com/charmbracelet/glow
+#
+# How a comment is shown depends on where it sits:
+#   - alone on its line(s)   --> a blockquote starting with the marker, one
+#                                quoted line per comment line, with the same
+#                                indentation so it stays inside its list item
+#   - inside a line of text  --> inline, as *[marker text]*, folded on one line
+# Comments inside fenced code blocks (``` or ~~~) and inside inline code spans
+# are left untouched, because there they are code and not comments.
+#
+# Known limits, all cosmetic since nothing is ever written back:
+#   - code blocks made by indenting four spaces are not recognised, so a comment
+#     inside one is rewritten too (fenced blocks are fine)
+#   - an inline code span that itself contains backticks may be misread
+#   - the TUI and the pager show the temporary copy: edits to the original need
+#     a new run, and relative image paths do not resolve
+#
+# Works on macOS and Linux.
+#
+# Exit codes:
+#   0 : the file was rendered (or printed with -r)
+#   1 : the conversion or glow itself failed
+#   2 : usage error, unreadable file or missing dependency
+#
+# Examples:
+#   glowc notes.md                    --> render to the terminal, like 'glow notes.md'
+#   glowc -t notes.md                 --> open in the glow TUI, like 'glow -t notes.md'
+#   glowc -p notes.md                 --> render through the pager, like 'glow -p'
+#   glowc -w 100 notes.md             --> word-wrap at 100 columns
+#   glowc -s dark notes.md            --> pick the glow style (name or JSON path)
+#   glowc -m 'NOTE:' notes.md         --> use 'NOTE:' as the marker
+#   glowc -r notes.md                 --> print the converted Markdown, glow not involved
+#   git show HEAD:notes.md | glowc -  --> read the Markdown from stdin
+#
+# Requirements: perl 5.14+ (preinstalled on macOS and on Ubuntu), glow
+# (https://github.com/charmbracelet/glow) and the base utilities mktemp,
+# basename and rm. With -r only perl is needed. They are all checked right after
+# the flags are read: when one is missing the script names every missing command
+# and stops there, before it looks at the file. It never installs anything.
+#
+# Note on portability: macOS still ships bash 3.2, so this script deliberately
+# avoids anything newer (no mapfile, no associative arrays, no ${var,,}), and
+# sticks to what BSD and GNU userlands share: 'mktemp -d' without a template,
+# no 'mktemp --suffix', no 'sed -i'. 'set -e' is deliberately not used either:
+# every step is checked explicitly instead.
+
+usage() {
+  echo "Usage: glowc [-t | -p] [-w <columns>] [-s <style>] [-m <marker>] [-r] [-h] <file.md | ->"
+  echo ""
+  echo "Options:"
+  echo "  -t               open the result in the glow TUI"
+  echo "  -p               show the result through the pager"
+  echo "  -w <columns>     word-wrap at <columns> (0 disables wrapping)"
+  echo "  -s <style>       glow style: a name (auto, dark, light, ...) or a JSON path"
+  echo "  -m <marker>      text put in front of every comment (default: 💬)"
+  echo "  -r               raw: print the converted Markdown and stop, without glow"
+  echo "  -h               show this help message"
+  echo ""
+  echo "Arguments:"
+  echo "  <file.md>        the Markdown file to render; '-' reads it from stdin"
+  echo ""
+  echo "Examples:"
+  echo "  glowc -t notes.md       # TUI, comments visible"
+  echo "  glowc -r notes.md       # only the conversion, good for piping"
+}
+
+# 1. defaults, then the flags that may override them
+tui=false
+pager=false
+width=""
+style=""
+marker="💬"
+raw=false
+
+# the leading ':' turns on silent error reporting, so unknown flags and missing
+# values are handled by the two cases at the bottom instead of by getopts itself
+while getopts ":tpw:s:m:rh" flag; do
+  case "$flag" in
+    t) tui=true ;;
+    p) pager=true ;;
+    w) width="$OPTARG" ;;
+    s) style="$OPTARG" ;;
+    m) marker="$OPTARG" ;;
+    r) raw=true ;;
+    h) usage; exit 0 ;;
+    \?) echo "Error: unknown option '-$OPTARG'." >&2; echo "" >&2; usage >&2; exit 2 ;;
+    :)  echo "Error: option '-$OPTARG' requires a value." >&2; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+# 2. check the dependencies, before the arguments are even looked at: a machine
+# that cannot run the script says so at once, whatever was asked. only -h and a
+# malformed flag are answered earlier, since help must work everywhere. what is
+# needed depends on the mode: perl always, glow and the utilities behind the
+# temporary copy only when something is rendered (-r stops before them).
+# nothing is installed and nothing is suggested: a missing command is named,
+# and the script exits
+required_commands=(perl)
+if [ "$raw" = false ]; then
+  required_commands+=(glow mktemp basename rm)
+fi
+
+# every missing command is collected first, so one run reports them all
+missing_commands=()
+for command_name in "${required_commands[@]}"; do
+  if ! command -v "$command_name" > /dev/null; then
+    missing_commands+=("$command_name")
+  fi
+done
+
+if [ ${#missing_commands[@]} -gt 0 ]; then
+  echo "Error: ${#missing_commands[@]} required command(s) not found:" >&2
+  for command_name in "${missing_commands[@]}"; do
+    echo "  - $command_name" >&2
+  done
+  exit 2
+fi
+
+# the conversion relies on the /r substitution flag, which perl gained in 5.14
+if ! perl -e 'exit($] >= 5.014 ? 0 : 1)'; then
+  echo "Error: perl 5.14 or newer is required, found $(perl -e 'print $]')." >&2
+  exit 2
+fi
+
+# 3. validate the arguments before reading the file
+if [ $# -eq 0 ]; then
+  echo "Error: you must provide a markdown file (or '-' for stdin)." >&2
+  echo "" >&2
+  usage >&2
+  exit 2
+fi
+
+if [ $# -gt 1 ]; then
+  echo "Error: unexpected argument '$2' (one file at a time, flags go before it)." >&2
+  echo "" >&2
+  usage >&2
+  exit 2
+fi
+
+source_file="$1"
+
+if [ "$tui" = true ] && [ "$pager" = true ]; then
+  echo "Error: -t and -p are two different ways to show the result, pick one." >&2
+  exit 2
+fi
+
+if [ "$raw" = true ] && { [ "$tui" = true ] || [ "$pager" = true ] || [ -n "$width" ] || [ -n "$style" ]; }; then
+  echo "Error: -r prints the Markdown without glow, so -t, -p, -w and -s make no sense with it." >&2
+  exit 2
+fi
+
+case "$width" in
+  *[!0-9]*)
+    echo "Error: -w needs a whole number of columns, got '$width'." >&2
+    exit 2 ;;
+esac
+
+# a line break in the marker would split the blockquote line it starts
+case "$marker" in
+  *$'\n'*)
+    echo "Error: -m needs a marker that fits on one line." >&2
+    exit 2 ;;
+esac
+
+if [ "$source_file" = "-" ]; then
+  if [ -t 0 ]; then
+    echo "Error: '-' reads the Markdown from stdin, but stdin is the terminal." >&2
+    exit 2
+  fi
+elif [ -d "$source_file" ]; then
+  echo "Error: '$source_file' is a directory, not a markdown file." >&2
+  exit 2
+elif [ ! -r "$source_file" ]; then
+  echo "Error: cannot read '$source_file'." >&2
+  exit 2
+fi
+
+# 4. the conversion
+
+# convert_comments: read Markdown on stdin, print it on stdout with every HTML
+# comment rewritten as visible Markdown. the whole text is read in one go
+# (-0777) because a comment or a fence can span many lines.
+#
+# one regex walks the text and matches, in this order:
+#   a. a fenced code block, opened by three or more backticks or tildes and
+#      closed by the same run (or by the end of the text, as CommonMark says);
+#      the fence may be indented or quoted, which is the case inside lists
+#   b. an inline code span on a single line
+#   c. an HTML comment
+# (a) and (b) are matched only to be printed back as they are: consuming them
+# is what keeps the comments inside them from being seen by (c).
+#
+# the marker travels through the environment and not through the program text,
+# so it can hold quotes or any other character without being read as perl.
+# the file comes in through a shell redirection and never as a perl argument:
+# perl opens its arguments in a way that would run a file named 'x|' as a command
+convert_comments() {
+  COMMENT_MARKER="$marker" perl -0777 -pe '
+    my $marker = $ENV{COMMENT_MARKER};
+    s{
+      ( ^[ \t>]*(`{3,}|~{3,})[^\n]*\n .*? (?: ^[ \t>]*\2[`~]*[ \t]*$ | \z )
+      | `+[^`\n]+`+
+      )
+      | (^[ \t]*)? <!-- \s* (.*?) \s* --> ([ \t]*$)?
+    }{
+      if (defined $1) {
+        $1;
+      } else {
+        my ($lead, $text, $trail) = ($3, $4, $5);
+        if (defined $lead && defined $trail) {
+          # alone on its line(s): a blockquote, set apart by blank lines
+          "\n$lead> $marker " . ($text =~ s/[ \t]*\n[ \t]*/\n$lead> /gr) . "\n";
+        } else {
+          # inside a line of text: stay inline, folded on one line
+          ($lead // "") . "*[$marker " . ($text =~ s/\s*\n\s*/ /gr) . "]*" . ($trail // "");
+        }
+      }
+    }gmsxe;
+  '
+}
+
+# 5. raw mode: the converted Markdown goes straight to stdout, nothing else to do
+if [ "$raw" = true ]; then
+  if [ "$source_file" = "-" ]; then
+    convert_comments
+  else
+    convert_comments < "$source_file"
+  fi
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    echo "Error: the conversion failed (perl exited with $status)." >&2
+    exit 1
+  fi
+  exit 0
+fi
+
+# 6. write the converted copy in a private temporary directory. glow picks how
+# to render a file from its extension and shows anything that is not Markdown as
+# a code block, so the copy keeps the original name (the TUI title stays
+# meaningful too) and gets a '.md' when the name has no Markdown extension.
+# a bare 'mktemp -d' is the one form BSD and GNU agree on
+if [ "$source_file" = "-" ]; then
+  copy_name="stdin.md"
+else
+  copy_name=$(basename "$source_file")
+  case "$copy_name" in
+    *.md | *.markdown | *.mdown | *.mkdn | *.mkd) ;;
+    *) copy_name="$copy_name.md" ;;
+  esac
+fi
+
+if ! temp_dir=$(mktemp -d); then
+  echo "Error: cannot create a temporary directory." >&2
+  exit 1
+fi
+
+# the copy is removed however the script ends: the signals only call 'exit',
+# which in turn fires the EXIT trap
+trap 'rm -rf "$temp_dir"' EXIT
+trap 'exit 130' INT TERM HUP
+
+copy="$temp_dir/$copy_name"
+
+if [ "$source_file" = "-" ]; then
+  convert_comments > "$copy"
+else
+  convert_comments < "$source_file" > "$copy"
+fi
+status=$?
+if [ "$status" -ne 0 ]; then
+  echo "Error: the conversion failed (perl exited with $status)." >&2
+  exit 1
+fi
+
+# 7. hand the copy to glow, with the flags that were asked for
+glow_args=()
+if [ "$tui" = true ]; then
+  glow_args+=(--tui)
+fi
+if [ "$pager" = true ]; then
+  glow_args+=(--pager)
+fi
+if [ -n "$width" ]; then
+  glow_args+=(--width "$width")
+fi
+if [ -n "$style" ]; then
+  glow_args+=(--style "$style")
+fi
+
+# glow reads its input from stdin whenever stdin is not a terminal, and then
+# ignores the file it was given. that happens when the Markdown came in through
+# '-', and when this script runs from a pipeline, an editor or a job runner.
+# so in those cases stdin is pointed elsewhere: at the terminal for the TUI and
+# the pager, which need the keyboard, and at /dev/null otherwise
+if [ -t 0 ]; then
+  glow "${glow_args[@]}" "$copy"
+elif { [ "$tui" = true ] || [ "$pager" = true ]; } && (: < /dev/tty) 2> /dev/null; then
+  glow "${glow_args[@]}" "$copy" < /dev/tty
+else
+  glow "${glow_args[@]}" "$copy" < /dev/null
+fi
+status=$?
+
+if [ "$status" -ne 0 ]; then
+  echo "Error: glow exited with $status." >&2
+  exit 1
+fi
+
+exit 0
