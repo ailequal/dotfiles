@@ -1,0 +1,483 @@
+#!/usr/bin/env bash
+
+###############
+# git-release #
+###############
+
+# Release develop to main without leaving develop: fast-forward main to develop,
+# optionally tag the release, then push develop, main and the tag in a single
+# atomic push.
+#
+# Made for the simple solo workflow: the work happens on develop, and main only
+# ever moves forward to a develop commit that is ready. It replaces
+#
+#   git fetch . develop:main
+#   git push origin main:main
+#
+# and adds the checks those two commands lack. Before anything changes it makes
+# sure that:
+#   - develop has no uncommitted changes, when it is the checked out branch
+#   - develop is not behind the remote (work pushed from another machine)
+#   - main, local and remote, is an ancestor of develop, so the move is a
+#     fast-forward and history is never rewritten
+#   - main is not checked out in any worktree (git refuses to move it then)
+#   - the tag is new, both locally and on the remote
+#
+# Local main is moved with 'git fetch . develop:main': fetching from the repo
+# itself only allows a fast-forward and never touches the working tree, which
+# is why develop can stay checked out. The push uses '--atomic': the remote
+# takes develop, main and the tag together or none of them, so a rejection
+# never leaves it half released. GitHub, GitLab, Bitbucket, Gitea and plain
+# ssh/file remotes all support it.
+#
+# The tag is annotated ('git tag -a -m'), so with 'tag.gpgSign = true' it is
+# signed as well. If the push fails after the tag was created, fix the cause
+# and run the same command again: a local tag that already points at the
+# release commit is reused instead of being reported as a conflict.
+#
+# The remote is fetched before the checks, also in a dry run: that only
+# refreshes the remote-tracking branches (origin/*), nothing local moves.
+#
+# Since the script is called git-release and lives on the PATH, git also runs
+# it as a subcommand: 'git release -t v1.2.0'.
+#
+# Works on macOS and Linux, called from bash or zsh (it always runs in bash).
+#
+# Exit codes:
+#   0 : released (or the dry run completed, or there was nothing to release)
+#   1 : a step failed while releasing, see the output
+#   2 : usage error, or a check failed before anything was changed
+#
+# Examples:
+#   git-release                      --> fast-forward main to develop and push, asks first
+#   git-release -t v1.2.0            --> same, and tag the release v1.2.0
+#   git-release -t v1.2.0 -m "..."   --> same, with a custom tag message
+#   git-release -n -t v1.2.0         --> dry run: show what would happen, change nothing
+#   git-release -y -t v1.2.0         --> no confirmation (needed without a terminal)
+#   git-release -d master            --> release to master (auto-detected when main is missing)
+#   git-release -s next -r upstream  --> another source branch and remote
+#
+# Requirements: git >= 2.7 (for 'git remote get-url' and 'git worktree list').
+#
+# Note on portability: macOS still ships bash 3.2, so this script deliberately
+# avoids anything newer (no mapfile, no associative arrays, no ${var,,}).
+# 'set -e' is also deliberately not used: several git probes legitimately
+# return non-zero (a missing ref, a commit that is not an ancestor), so every
+# step is checked explicitly instead.
+
+usage() {
+  echo "Usage: git-release [-t <tag>] [-m <message>] [-s <source>] [-d <dest>] [-r <remote>] [-n] [-y] [-h]"
+  echo ""
+  echo "Fast-forward <dest> to <source>, optionally tag it, and push both branches"
+  echo "and the tag to <remote> in one atomic push. The working tree is not touched."
+  echo ""
+  echo "Options:"
+  echo "  -t <tag>         tag the release commit (annotated, e.g. v1.2.0)"
+  echo "  -m <message>     tag message (default: \"Release <tag>\"); needs -t"
+  echo "  -s <source>      branch to release (default: develop)"
+  echo "  -d <dest>        branch to fast-forward (default: main, or master if there"
+  echo "                   is no main)"
+  echo "  -r <remote>      remote to push to (default: origin)"
+  echo "  -n               dry run: run the checks, show what would happen, change nothing"
+  echo "  -y               do not ask for confirmation (required without a terminal)"
+  echo "  -h               show this help message"
+  echo ""
+  echo "Examples:"
+  echo "  git-release -n -t v1.2.0        # preview"
+  echo "  git-release -t v1.2.0           # release and tag"
+  echo "  git release -y                  # also works as a git subcommand"
+}
+
+err() {
+  echo "Error: $*" >&2
+}
+
+# 1. defaults, then the flags that may override them
+source_branch="develop"
+dest_branch=""
+remote="origin"
+tag=""
+tag_message=""
+message_set=false
+assume_yes=false
+dry_run=false
+
+# the leading ':' turns on silent error reporting, so unknown flags and missing
+# values are handled by the two cases at the bottom instead of by getopts itself
+while getopts ":t:m:s:d:r:nyh" flag; do
+  case "$flag" in
+    t) tag="$OPTARG" ;;
+    m) tag_message="$OPTARG"; message_set=true ;;
+    s) source_branch="$OPTARG" ;;
+    d) dest_branch="$OPTARG" ;;
+    r) remote="$OPTARG" ;;
+    n) dry_run=true ;;
+    y) assume_yes=true ;;
+    h) usage; exit 0 ;;
+    \?) err "unknown option '-$OPTARG'."; echo "" >&2; usage >&2; exit 2 ;;
+    :)  err "option '-$OPTARG' requires a value."; exit 2 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+if [ $# -gt 0 ]; then
+  err "unexpected argument '$1' (every input is passed through a flag, e.g. -t $1)."
+  echo "" >&2
+  usage >&2
+  exit 2
+fi
+
+# 2. validate the input, then the repository, before changing anything
+if [ -z "$source_branch" ] || [ -z "$remote" ]; then
+  err "-s and -r need a non-empty value."
+  exit 2
+fi
+
+if [ "$message_set" = true ]; then
+  if [ -z "$tag" ]; then
+    err "-m sets the tag message, so it needs -t as well."
+    exit 2
+  fi
+  if [ -z "$tag_message" ]; then
+    err "-m needs a non-empty message."
+    exit 2
+  fi
+fi
+if [ -n "$tag" ] && [ -z "$tag_message" ]; then
+  tag_message="Release $tag"
+fi
+
+if ! command -v git > /dev/null; then
+  err "'git' is not installed."
+  exit 2
+fi
+
+if [ "$(git rev-parse --is-inside-work-tree 2> /dev/null)" != "true" ]; then
+  err "not inside a git working tree."
+  exit 2
+fi
+
+# names are checked by git's own rules, so a typo fails here and not halfway
+for name in "$source_branch" ${dest_branch:+"$dest_branch"}; do
+  if ! git check-ref-format --branch "$name" > /dev/null 2>&1; then
+    err "'$name' is not a valid branch name."
+    exit 2
+  fi
+done
+if [ -n "$tag" ] && ! git check-ref-format "refs/tags/$tag"; then
+  err "'$tag' is not a valid tag name."
+  exit 2
+fi
+
+if ! remote_url=$(git remote get-url "$remote" 2> /dev/null); then
+  err "no remote named '$remote' (see 'git remote -v')."
+  exit 2
+fi
+
+# 3. small helpers
+
+# quote_args <args...>: the arguments as one line that can be pasted back into
+# a shell; anything beyond plain ref characters is single-quoted
+quote_args() {
+  local arg line=""
+  for arg in "$@"; do
+    case "$arg" in
+      "" | *[!A-Za-z0-9_./:@^{}=+-]*) arg="'$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")'" ;;
+    esac
+    line="$line $arg"
+  done
+  printf '%s\n' "${line# }"
+}
+
+# run <command...>: print the command, then run it unless this is a dry run.
+# meant for plain commands only, pipelines and redirections stay inline
+run() {
+  if [ "$dry_run" = true ]; then
+    echo "  would run: $(quote_args "$@")"
+    return 0
+  fi
+  echo "  \$ $(quote_args "$@")"
+  "$@"
+}
+
+# full ref names everywhere: a tag or a remote-tracking branch with the same
+# short name can never be picked up by mistake
+local_exists() {
+  git show-ref --verify --quiet "refs/heads/$1"
+}
+
+remote_exists() {
+  git show-ref --verify --quiet "refs/remotes/$remote/$1"
+}
+
+# is_ancestor <a> <b>: true when <a> is <b> or is in the history of <b>
+is_ancestor() {
+  git merge-base --is-ancestor "$1" "$2"
+}
+
+short() {
+  git rev-parse --short "$1"
+}
+
+# list the commits in <range>, indented, at most 20 of them
+show_commits() {
+  local total
+  total=$(git rev-list --count "$1")
+  git --no-pager log --oneline --no-decorate --max-count=20 "$1" | sed 's/^/    /'
+  if [ "$total" -gt 20 ]; then
+    echo "    ... and $((total - 20)) more"
+  fi
+}
+
+# 4. the branches. without -d, main wins over master; a branch that only exists
+# on the remote counts too, 'git fetch .' creates the local one
+if [ -z "$dest_branch" ]; then
+  for candidate in main master; do
+    if local_exists "$candidate" || remote_exists "$candidate"; then
+      dest_branch="$candidate"
+      break
+    fi
+  done
+  if [ -z "$dest_branch" ]; then
+    err "found neither 'main' nor 'master', locally or on '$remote'; pass the branch with -d."
+    exit 2
+  fi
+fi
+
+if [ "$source_branch" = "$dest_branch" ]; then
+  err "the source and the destination are both '$source_branch'."
+  exit 2
+fi
+
+if ! local_exists "$source_branch"; then
+  err "there is no local branch '$source_branch'."
+  exit 2
+fi
+
+if ! local_exists "$dest_branch" && ! remote_exists "$dest_branch"; then
+  err "there is no branch '$dest_branch', locally or on '$remote'; create it first (git branch $dest_branch <commit>)."
+  exit 2
+fi
+
+# git refuses to move a branch that is checked out, in this worktree or in any
+# other one, so say where it is instead of letting the fetch fail later
+dest_worktree=$(git worktree list --porcelain 2> /dev/null \
+  | awk -v ref="branch refs/heads/$dest_branch" '/^worktree /{ wt = substr($0, 10) } $0 == ref { print wt; exit }')
+if [ -n "$dest_worktree" ]; then
+  err "'$dest_branch' is checked out in $dest_worktree; switch that worktree to another branch first (e.g. git switch $source_branch)."
+  exit 2
+fi
+
+# uncommitted work only matters on the branch being released: when another
+# branch is checked out, its changes have nothing to do with this release
+current_branch=$(git symbolic-ref -q --short HEAD)
+if [ "$current_branch" = "$source_branch" ] && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  err "'$source_branch' has uncommitted changes; commit or stash them first."
+  git status --short --untracked-files=no | sed 's/^/    /' >&2
+  exit 2
+fi
+
+# 5. bring the remote-tracking branches up to date, then compare
+echo "Fetching $remote..."
+if ! git fetch --quiet "$remote"; then
+  err "could not fetch '$remote' ($remote_url)."
+  exit 2
+fi
+
+source_sha=$(git rev-parse "refs/heads/$source_branch")
+
+dest_local_sha=""
+if local_exists "$dest_branch"; then
+  dest_local_sha=$(git rev-parse "refs/heads/$dest_branch")
+fi
+
+source_remote_sha=""
+if remote_exists "$source_branch"; then
+  source_remote_sha=$(git rev-parse "refs/remotes/$remote/$source_branch")
+fi
+
+dest_remote_sha=""
+if remote_exists "$dest_branch"; then
+  dest_remote_sha=$(git rev-parse "refs/remotes/$remote/$dest_branch")
+fi
+
+# the remote develop must be part of the local one: ahead is fine (it gets
+# pushed), behind or diverged means work from somewhere else would be lost
+if [ -n "$source_remote_sha" ] && ! is_ancestor "$source_remote_sha" "$source_sha"; then
+  if is_ancestor "$source_sha" "$source_remote_sha"; then
+    err "'$source_branch' is behind '$remote/$source_branch'; update it first (git pull --ff-only)."
+  else
+    err "'$source_branch' and '$remote/$source_branch' have diverged; reconcile them first."
+  fi
+  echo "  only on $remote/$source_branch:" >&2
+  show_commits "$source_sha..$source_remote_sha" >&2
+  exit 2
+fi
+
+# main must be part of develop, locally and on the remote, or the move would
+# not be a fast-forward. the usual cause is a hotfix committed straight on main
+# require_fast_forward <label> <sha>: exit when <sha> is not part of develop
+require_fast_forward() {
+  [ -n "$2" ] || return 0
+  is_ancestor "$2" "$source_sha" && return 0
+  err "'$1' has commits that '$source_branch' does not have, so it cannot be fast-forwarded."
+  echo "  only on $1:" >&2
+  show_commits "$source_sha..$2" >&2
+  echo "  bring them into $source_branch first, e.g. git merge $1" >&2
+  exit 2
+}
+require_fast_forward "$dest_branch" "$dest_local_sha"
+require_fast_forward "$remote/$dest_branch" "$dest_remote_sha"
+
+# the tag must be new. the one exception is a local tag already on the release
+# commit, left behind by an earlier run whose push failed: that one is reused
+reuse_tag=false
+if [ -n "$tag" ]; then
+  if git show-ref --verify --quiet "refs/tags/$tag"; then
+    tag_sha=$(git rev-parse -q --verify "refs/tags/$tag^{commit}")
+    if [ "$tag_sha" = "$source_sha" ]; then
+      reuse_tag=true
+    else
+      err "tag '$tag' already exists locally, on $(git rev-parse --short "refs/tags/$tag^{}")."
+      exit 2
+    fi
+  fi
+  if ! remote_tag=$(git ls-remote --tags "$remote" "refs/tags/$tag" 2> /dev/null); then
+    err "could not list the tags of '$remote'."
+    exit 2
+  fi
+  if [ -n "$remote_tag" ]; then
+    err "tag '$tag' already exists on '$remote'."
+    exit 2
+  fi
+fi
+
+# nothing to do when every branch is already where it would end up
+if [ -z "$tag" ] && [ "$dest_local_sha" = "$source_sha" ] \
+  && [ "$dest_remote_sha" = "$source_sha" ] && [ "$source_remote_sha" = "$source_sha" ]; then
+  echo ""
+  echo "Nothing to release: $dest_branch, $source_branch and their copies on $remote are all at $(short "$source_sha")."
+  exit 0
+fi
+
+# the commits that reach the remote main, or the local one when the remote has
+# no main yet
+if [ -n "$dest_remote_sha" ]; then
+  base_sha="$dest_remote_sha"
+else
+  base_sha="$dest_local_sha"
+fi
+new_commits=$(git rev-list --count "$base_sha..$source_sha")
+last_tag=$(git describe --tags --abbrev=0 "$source_sha" 2> /dev/null)
+
+# 6. show what is about to happen, then confirm unless unattended or harmless
+echo ""
+echo "# setup #"
+echo "#########"
+echo ""
+echo "Repo:     $(basename "$(git rev-parse --show-toplevel)")"
+echo "Remote:   $remote ($remote_url)"
+echo "Release:  $source_branch -> $dest_branch"
+echo "Commit:   $(git --no-pager log -1 --format='%h %s' "$source_sha")"
+if [ -z "$tag" ]; then
+  echo "Tag:      none (last tag: ${last_tag:-none})"
+elif [ "$reuse_tag" = true ]; then
+  echo "Tag:      $tag, already created locally on this commit, reused"
+else
+  echo "Tag:      $tag \"$tag_message\" (last tag: ${last_tag:-none})"
+fi
+if [ "$dry_run" = true ]; then
+  echo "Mode:     dry run (nothing will be changed)"
+fi
+echo ""
+if [ -z "$dest_remote_sha" ]; then
+  echo "'$dest_branch' does not exist on $remote yet: it will be created."
+fi
+if [ "$new_commits" -eq 0 ]; then
+  echo "No new commits for $dest_branch: it is already at $(short "$source_sha")."
+else
+  echo "$new_commits commit(s) will land on $dest_branch:"
+  show_commits "$base_sha..$source_sha"
+fi
+echo ""
+
+if [ "$dry_run" = false ] && [ "$assume_yes" = false ]; then
+  # without a terminal 'read' would get no answer (or a wrong one), so refuse
+  if [ ! -t 0 ]; then
+    err "no terminal to ask for confirmation on; pass -y to release unattended."
+    exit 2
+  fi
+  read -r -p "Do you want to release? [y/n] " -n 1 REPLY
+  echo ""
+  case "$REPLY" in
+    [Yy]) ;;
+    *) echo ""; echo "Script aborted."; exit 0 ;;
+  esac
+fi
+
+echo ""
+echo "# processing #"
+echo "##############"
+echo ""
+
+# 7. move the local main. fetching from '.' (this repo) only accepts a
+# fast-forward, which the checks above already guarantee
+echo "[1/3] $dest_branch"
+if [ "$dest_local_sha" = "$source_sha" ]; then
+  echo "  already at $source_branch ($(short "$source_sha"))"
+elif ! run git fetch --no-tags . "refs/heads/$source_branch:refs/heads/$dest_branch"; then
+  echo ""
+  err "could not move '$dest_branch'; nothing was pushed."
+  exit 1
+fi
+echo ""
+
+# 8. tag the release commit. annotated, so tag.gpgSign signs it
+echo "[2/3] tag"
+if [ -z "$tag" ]; then
+  echo "  none requested (-t)"
+elif [ "$reuse_tag" = true ]; then
+  echo "  $tag already points at $(short "$source_sha"), reused"
+elif ! run git tag -a -m "$tag_message" "$tag" "$source_sha"; then
+  echo ""
+  err "could not create tag '$tag'; nothing was pushed."
+  exit 1
+fi
+echo ""
+
+# 9. one atomic push: develop, main and the tag land together or not at all
+echo "[3/3] push"
+push_refs=("refs/heads/$source_branch:refs/heads/$source_branch" "refs/heads/$dest_branch:refs/heads/$dest_branch")
+if [ -n "$tag" ]; then
+  push_refs+=("refs/tags/$tag:refs/tags/$tag")
+fi
+if ! run git push --atomic "$remote" "${push_refs[@]}"; then
+  echo ""
+  err "the push failed. It is atomic, so '$remote' is unchanged."
+  echo "Fix the cause and run the same command again (a local tag on this commit is reused)." >&2
+  echo "Or undo the local changes:" >&2
+  if [ -n "$dest_local_sha" ]; then
+    echo "  git branch -f $dest_branch $(short "$dest_local_sha")" >&2
+  else
+    echo "  git branch -D $dest_branch" >&2
+  fi
+  if [ -n "$tag" ] && [ "$reuse_tag" = false ]; then
+    echo "  git tag -d $tag" >&2
+  fi
+  exit 1
+fi
+echo ""
+
+# 10. report
+echo "# end #"
+echo "#######"
+echo ""
+
+if [ "$dry_run" = true ]; then
+  echo "Dry run complete: nothing was changed."
+  exit 0
+fi
+
+echo "Released $source_branch to $dest_branch on $remote at $(short "$source_sha")${tag:+, tagged $tag}."
+echo "Done."
+exit 0
