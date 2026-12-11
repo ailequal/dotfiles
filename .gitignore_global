@@ -54,3 +54,6 @@ Session.vim
 
 # secrets
 .env
+
+# temp
+temp/
