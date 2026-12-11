@@ -11,68 +11,76 @@ sudo apt-get -y update && sudo apt-get -y upgrade && sudo apt-get -y autoremove
 
 # apt
 apt_packages=(
-  build-essential
-  # chafa
-  cloc
-  curl
-  fastfetch
-  ffmpeg
-  fzf
-  gimp
-  git
-  gnome-shell-extensions
-  gnome-shell-extension-manager
-  # gnome-tweaks
-  gpg
-  handbrake
-  htop
-  inetutils-traceroute
-  iperf3
-  lm-sensors
-  lolcat
-  lsof
-  make
-  mpv
-  net-tools
-  nmap
-  openssl
-  pipx
-  pngquant
-  python3
-  python-is-python3
-  python3-dev
-  python3-pip
-  python3-venv
-  ripgrep
-  shellcheck
-  software-properties-gtk
-  speedtest-cli
-  sqlite3
-  s-tui
-  tar
-  tig
-  # tmate
-  tmux
-  tree
-  vim
-  vlc
-  wavemon
-  wl-clipboard
+  build-essential               # gcc, g++, make and libc headers to compile c/c++ code
+  # chafa                       # shows images in the terminal
+  cloc                          # counts lines of code per language
+  curl                          # transfers data from or to a url
+  fastfetch                     # shows system info with the os logo
+  ffmpeg                        # converts, records and streams audio and video
+  fzf                           # command-line fuzzy finder
+  gimp                          # image editor
+  git                           # version control system
+  gnome-shell-extensions        # official pack of gnome shell extensions
+  gnome-shell-extension-manager # app to browse, install and configure gnome shell extensions
+  # gnome-tweaks                # advanced gnome settings (fonts, themes, startup apps)
+  gpg                           # gnu privacy guard, encryption and signing (openpgp)
+  handbrake                     # video transcoder
+  htop                          # interactive process viewer
+  inetutils-traceroute          # traceroute command, shows the network path to a host
+  intel-media-va-driver         # va-api video acceleration driver for intel gpus (broadwell and newer)
+  iperf3                        # measures network bandwidth between two hosts
+  libfuse2t64                   # fuse 2 runtime needed by appimages (named libfuse2 before 24.04)
+  libimage-exiftool-perl        # exiftool command, reads and writes metadata of photos and media files
+  libopengl0                    # opengl runtime library required by some prebuilt gui apps
+  libssl-dev                    # openssl headers to compile software that uses tls
+  lm-sensors                    # sensors command, reads cpu temperatures, fan speeds and voltages
+  lolcat                        # rainbow colors for terminal output
+  lsof                          # lists open files and the processes using them
+  make                          # runs build recipes from a makefile
+  mpv                           # lightweight command-line media player
+  net-tools                     # legacy network commands (ifconfig, netstat, route, arp)
+  nmap                          # network and port scanner
+  openssl                       # tls and cryptography toolkit (certificates, keys, hashes)
+  pipx                          # installs python cli apps in isolated environments
+  pkg-config                    # lets build tools find installed libraries and their compiler flags
+  pngquant                      # lossy png compressor
+  python3                       # python interpreter
+  python-is-python3             # makes the python command point to python3
+  python3-dev                   # python headers to compile python packages with c extensions
+  python3-pip                   # python package installer
+  python3-venv                  # venv module to create python virtual environments
+  ripgrep                       # fast recursive grep (rg command)
+  shellcheck                    # linter for shell scripts
+  software-properties-gtk       # software & updates gui (repositories and drivers)
+  speedtest-cli                 # internet speed test from the terminal
+  sqlite3                       # command-line shell for sqlite databases
+  s-tui                         # terminal monitor for cpu temperature, frequency, power and load
+  tar                           # creates and extracts tar archives
+  tig                           # terminal ui for git history
+  # tmate                       # instant terminal sharing based on tmux
+  tmux                          # terminal multiplexer
+  tree                          # shows directories as a tree
+  vainfo                        # shows which va-api video acceleration profiles the gpu driver supports
+  vim                           # terminal text editor
+  vlc                           # multimedia player
+  wavemon                       # terminal monitor for wifi signal and noise levels
+  whois                         # looks up domain and ip registration info
+  wl-clipboard                  # wl-copy and wl-paste commands, clipboard access on wayland
 )
 sudo apt-get -y install "${apt_packages[@]}"
 
 # snap
 snap_packages=(
-  0ad
-  bruno
-  slack
-  spotify
-  telegram-desktop
+  0ad              # 0 a.d., historical real-time strategy game
+  bruno            # open source api client (alternative to postman)
+  slack            # team chat
+  spotify          # music streaming
+  telegram-desktop # messaging app
 )
 sudo snap install "${snap_packages[@]}"
 
 # snap (classic confinement)
 snap_classic_packages=(
-  code
+  code # visual studio code editor
 )
 sudo snap install --classic "${snap_classic_packages[@]}"

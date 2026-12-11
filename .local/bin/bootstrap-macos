@@ -11,84 +11,84 @@ brew update && brew upgrade
 
 # casks
 brew_casks=(
-  1password
-  # alacritty
-  appcleaner
-  bruno
-  coconutbattery
-  cyberduck
-  discord
-  docker-desktop
-  firefox
-  font-jetbrains-mono-nerd-font
-  ghostty
-  # logitech-options
-  # google-backup-and-sync
-  google-chrome
-  handbrake-app
-  # karabiner-elements
-  keepingyouawake
-  keka
-  # mactracker
-  markedit
-  # monitorcontrol
-  slack
-  spotify
-  stats
-  sublime-text
-  telegram
-  transmission
-  visual-studio-code
-  vlc
+  1password                     # password manager
+  # alacritty                   # gpu-accelerated terminal emulator
+  appcleaner                    # uninstalls apps together with their leftover files
+  bruno                         # open source api client (alternative to postman)
+  coconutbattery                # shows battery health of the mac and connected ios devices
+  cyberduck                     # ftp, sftp and cloud storage browser
+  discord                       # voice and text chat
+  docker-desktop                # docker engine with a gui to build and run containers
+  firefox                       # web browser
+  font-jetbrains-mono-nerd-font # jetbrains mono font patched with nerd fonts icons
+  ghostty                       # gpu-accelerated terminal emulator with native ui
+  # logitech-options            # settings app for logitech devices
+  # google-backup-and-sync      # old google drive sync client (cask no longer exists)
+  google-chrome                 # web browser
+  handbrake-app                 # video transcoder
+  # karabiner-elements          # keyboard customizer (key remapping)
+  keepingyouawake               # menu bar tool that prevents the mac from sleeping
+  keka                          # file archiver (7z, zip, rar and more)
+  # mactracker                  # specs of every apple product ever made
+  markedit                      # markdown editor
+  # monitorcontrol              # controls brightness and volume of external monitors
+  slack                         # team chat
+  spotify                       # music streaming
+  stats                         # system monitor for the menu bar
+  sublime-text                  # text editor
+  telegram                      # messaging app
+  transmission                  # bittorrent client
+  visual-studio-code            # visual studio code editor
+  vlc                           # multimedia player
 )
 brew install --cask --adopt "${brew_casks[@]}"
 
 # formulae
 brew_formulae=(
-  bat
-  # chafa
-  curl
-  dua-cli
-  eza
-  fastfetch
-  fd
-  ffmpeg
-  fzf
-  gh
-  git
-  git-delta
-  glow
-  gnupg
-  go
-  herdr
-  htop
-  iperf3
-  just
-  lazydocker
-  lazygit
-  lolcat
-  mactop
-  mpv
-  neovim
-  nmap
-  opencode
-  openspec
-  openssl
-  pinentry-mac
-  pngquant
-  ripgrep
-  shellcheck
-  # sqlite
-  # thefuck
-  tig
-  # tmate
-  tmux
-  tokei
-  tree
-  uv
-  vim
-  yt-dlp
-  zellij
-  zoxide
+  bat          # cat clone with syntax highlighting and git integration
+  # chafa      # shows images in the terminal
+  curl         # transfers data from or to a url
+  dua-cli      # disk usage analyzer with interactive cleanup
+  eza          # modern replacement for ls
+  fastfetch    # shows system info with the os logo
+  fd           # fast and user-friendly alternative to find
+  ffmpeg       # converts, records and streams audio and video
+  fzf          # command-line fuzzy finder
+  gh           # github command-line tool
+  git          # version control system
+  git-delta    # syntax-highlighting pager for git and diff output
+  glow         # renders markdown in the terminal
+  gnupg        # gnu privacy guard, encryption and signing (openpgp)
+  go           # go programming language toolchain
+  herdr        # terminal multiplexer for ai coding agents
+  htop         # interactive process viewer
+  iperf3       # measures network bandwidth between two hosts
+  just         # command runner for project recipes (justfile)
+  lazydocker   # terminal ui for docker
+  lazygit      # terminal ui for git
+  lolcat       # rainbow colors for terminal output
+  mactop       # terminal monitor for apple silicon (cpu, gpu, power)
+  mpv          # lightweight command-line media player
+  neovim       # vim fork focused on extensibility
+  nmap         # network and port scanner
+  opencode     # ai coding agent for the terminal
+  openspec     # spec-driven development for ai coding assistants
+  openssl      # tls and cryptography toolkit (certificates, keys, hashes)
+  pinentry-mac # macos passphrase dialog for gpg
+  pngquant     # lossy png compressor
+  ripgrep      # fast recursive grep (rg command)
+  shellcheck   # linter for shell scripts
+  # sqlite     # command-line shell for sqlite databases
+  # thefuck    # corrects the previous mistyped command
+  tig          # terminal ui for git history
+  # tmate      # instant terminal sharing based on tmux
+  tmux         # terminal multiplexer
+  tokei        # counts lines of code per language
+  tree         # shows directories as a tree
+  uv           # fast python package and project manager
+  vim          # terminal text editor
+  yt-dlp       # command-line audio and video downloader
+  zellij       # terminal workspace and multiplexer
+  zoxide       # smarter cd that remembers visited directories
 )
 brew install "${brew_formulae[@]}"
