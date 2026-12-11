@@ -4,6 +4,7 @@
 
 ## default
 
+```
 catppuccin.catppuccin-vsc
 catppuccin.catppuccin-vsc-icons
 catppuccin.catppuccin-vsc-pack
@@ -11,9 +12,11 @@ editorconfig.editorconfig
 esbenp.prettier-vscode
 ms-azuretools.vscode-containers
 ms-vscode-remote.remote-containers
+```
 
 ## ailequal
 
+```
 angular.ng-template
 astro-build.astro-vscode
 bradlc.vscode-tailwindcss
@@ -41,7 +44,10 @@ ms-vscode-remote.remote-containers
 ms-vscode.cpptools
 oxc.oxc-vscode
 vscodevim.vim
+```
 
 ## vanilla
 
+```
 null
+```
