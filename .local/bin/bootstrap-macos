@@ -26,6 +26,7 @@ brew_casks=(
   # google-backup-and-sync      # old google drive sync client (cask no longer exists)
   google-chrome                 # web browser
   handbrake-app                 # video transcoder
+  herdr-app                     # desktop app for terminals and ai coding agents
   # karabiner-elements          # keyboard customizer (key remapping)
   keepingyouawake               # menu bar tool that prevents the mac from sleeping
   keka                          # file archiver (7z, zip, rar and more)

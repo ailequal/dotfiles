@@ -1,0 +1,27 @@
+{
+  "layouts": {
+    "main": {
+      "pane_gaps": "4",
+      "sidebar_button": "hide",
+      "space_marks": "color",
+      "helpers": "show"
+    }
+  },
+  "zoom": 1,
+  "sounds": {
+    "enabled": true
+  },
+  "font_ligatures": false,
+  "terminal_rtl": false,
+  "terminal_line_height": 1,
+  "terminal_cell_width": 1,
+  "terminal_scroll_speed": 1,
+  "telemetry": false,
+  "minimum_contrast": 1,
+  "appearance": "dark",
+  "updates": "notify",
+  "ui_font": "JetBrainsMono Nerd Font Mono",
+  "font": "JetBrainsMono Nerd Font Mono",
+  "font_size": 14,
+  "theme": "catppuccin-macchiato"
+}

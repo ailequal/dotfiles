@@ -1,0 +1,4 @@
+# recovery #
+############
+
+restore_screen = true # show the lost terminal's last saved screen above its replacement shell (after a reboot or crash)
