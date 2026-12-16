@@ -38,6 +38,7 @@ apt_packages=(
   lsof                          # lists open files and the processes using them
   make                          # runs build recipes from a makefile
   mpv                           # lightweight command-line media player
+  mpv-mpris                     # mpris plugin for mpv, lets media keys and desktop controls drive playback
   net-tools                     # legacy network commands (ifconfig, netstat, route, arp)
   nmap                          # network and port scanner
   openssl                       # tls and cryptography toolkit (certificates, keys, hashes)
